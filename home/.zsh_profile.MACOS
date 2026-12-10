@@ -60,6 +60,33 @@
      compinit
     fi
 
+# 	completion behavior (zsh equivalents of .inputrc)
+# 	------------------------------------------------------------
+
+    # Make Tab autocomplete regardless of filename case (completion-ignore-case)
+    zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+
+    # List all matches on the first Tab when completion is ambiguous
+    # (show-all-if-ambiguous, show-all-if-unmodified)
+    setopt AUTO_LIST
+    unsetopt LIST_AMBIGUOUS
+
+    # Add a trailing slash when completing directories, including symlinks (mark-symlinked-directories)
+    setopt AUTO_PARAM_SLASH
+
+    # Do not complete hidden files unless the word begins with a dot (match-hidden-files off)
+    unsetopt GLOB_DOTS
+
+    # Ask before showing more than 200 completions (completion-query-items 200).
+    # zsh doesn't page completions unless a list-prompt style is set (page-completions off)
+    LISTMAX=200
+
+    # Show file type markers in completion lists, like `ls -F` (visible-stats)
+    setopt LIST_TYPES
+
+    # Complete from the cursor position instead of the end of the word (skip-completed-text)
+    setopt COMPLETE_IN_WORD
+
     if [ -f "$HOMEBREW_PREFIX/opt/zsh-git-prompt/zshrc.sh" ]; then
         source "$HOMEBREW_PREFIX/opt/zsh-git-prompt/zshrc.sh"
 
@@ -94,6 +121,11 @@
     zle -N down-line-or-beginning-search
     bindkey "^[[A" up-line-or-beginning-search # Up
     bindkey "^[[B" down-line-or-beginning-search # Down
+    bindkey "^[OA" up-line-or-beginning-search # Up (application cursor mode)
+    bindkey "^[OB" down-line-or-beginning-search # Down (application cursor mode)
+
+    # Use Alt/Meta + Delete to delete the following word
+    bindkey "^[[3;3~" kill-word
 
 # 	-------------------------------
 #   4. JAVA CONFIGURATION
