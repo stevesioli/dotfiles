@@ -739,3 +739,165 @@ generate-release-notes() {
   echo "---"
   [ -n "$FULL_CHANGELOG_URL" ] && echo "**Full Changelog**: $FULL_CHANGELOG_URL"
 }
+
+# Creates annotated git tags for a monorepo release: one for the overall release (v<version>)
+# and one for each package whose package.json version changed in the release commit
+# (<name>@<version>). Each tag message is the release commit's subject.
+# Versions are read from the commit itself, not the working tree. Private packages are
+# skipped, as are tags that already exist unless --force is given.
+# Tags are created locally only unless --push or --force-push is given. Both push the current
+# branch if it is ahead of its upstream (or has none yet), plus only the tags created by this
+# run, after a Y(es)/N(o) confirmation. The push is atomic, so tags never land without the branch.
+# Must be run inside a monorepo with packages under packages/*. Requires jq.
+# Usage: git-tag-release [-n|--dry-run] [-f|--force] [-p|--push] [-P|--force-push] [-v version] [commit]
+# Options:
+#   -n, --dry-run     Print the tags that would be created or replaced, and what would be pushed
+#   -f, --force       Replace existing tags instead of skipping them (git tag -f)
+#   -p, --push        Push the branch if ahead and the new tags
+#   -P, --force-push  Like --push, but force-push the tags, and the branch with --force-with-lease
+#                     (only overwritten if the remote still matches your last fetch); use with
+#                     --force to update a release commit and tags that were already pushed
+#   -v version        Overall release version (default: the changed packages' version, which must agree)
+#   commit            Release commit to tag (default: HEAD)
+# Examples:
+#   git-tag-release                 # Tag HEAD, e.g. v1.0.0-rc.3 and @scope/pkg@1.0.0-rc.3
+#   git-tag-release --dry-run -p    # Preview the tags and the push
+#   git-tag-release -p              # Tag HEAD, then push the branch and tags
+#   git-tag-release -f -P           # After amending the release commit, move its tags and force-push both
+#   git-tag-release -v 1.0.0 abc123 # Tag commit abc123 with an explicit release version
+git-tag-release() {
+  local dry_run=0 force=0 push=0 force_push=0 release_version="" commit=""
+  local usage="Usage: git-tag-release [-n|--dry-run] [-f|--force] [-p|--push] [-P|--force-push] [-v version] [commit]"
+
+  # Parsed by hand since getopts has no long options
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--dry-run) dry_run=1;;
+      -f|--force) force=1;;
+      -p|--push) push=1;;
+      -P|--force-push) push=1; force_push=1;;
+      -v) [ -n "$2" ] || { echo "$usage" >&2; return 1; }; release_version="${2#v}"; shift;;
+      -*) echo "$usage" >&2; return 1;;
+      *) [ -z "$commit" ] || { echo "$usage" >&2; return 1; }; commit="$1";;
+    esac
+    shift
+  done
+  commit="${commit:-HEAD}"
+
+  command -v jq >/dev/null 2>&1 || { echo "Error: jq is required" >&2; return 1; }
+
+  local yellow=$'\e[33m' blue=$'\e[34m' green=$'\e[32m' red=$'\e[31m' grey=$'\e[90m' reset=$'\e[0m'
+
+  local sha parent message
+  sha=$(git rev-parse --verify --quiet "${commit}^{commit}") || { echo "${red}Error: unknown commit '$commit'${reset}" >&2; return 1; }
+  parent=$(git rev-parse --verify --quiet "${sha}^") || { echo "${red}Error: '$commit' has no parent to compare against${reset}" >&2; return 1; }
+  message=$(git log -1 --pretty=%s "$sha")
+
+  # Collect "name@version" for every public package whose version changed in this commit
+  local -a tags
+  local file pkg name version old_version versions=""
+  while IFS= read -r file; do
+    pkg=$(git show "$sha:$file" 2>/dev/null) || continue  # package.json deleted in this commit
+    [ "$(jq -r '.private // false' <<<"$pkg")" = "true" ] && continue
+    name=$(jq -r '.name // empty' <<<"$pkg")
+    version=$(jq -r '.version // empty' <<<"$pkg")
+    [ -z "$name" ] || [ -z "$version" ] && continue
+    old_version=$(git show "$parent:$file" 2>/dev/null | jq -r '.version // empty' 2>/dev/null)
+    [ "$version" = "$old_version" ] && continue
+    tags+=("$name@$version")
+    versions+="$version"$'\n'
+  done < <(git diff --name-only "$parent" "$sha" -- 'packages/*/package.json')
+
+  [ ${#tags[@]} -eq 0 ] && { echo "${yellow}No package versions changed in $(git rev-parse --short "$sha") ($message)${reset}" >&2; return 1; }
+
+  if [ -z "$release_version" ]; then
+    local unique_versions
+    unique_versions=$(printf '%s' "$versions" | sort -u)
+    if [ "$(printf '%s\n' "$unique_versions" | wc -l)" -ne 1 ]; then
+      echo "${red}Error: changed packages have different versions; pass the release version with -v${reset}" >&2
+      printf '  %s\n' "${tags[@]}" >&2
+      return 1
+    fi
+    release_version="$unique_versions"
+  fi
+
+  # Overall release tag goes first, then the package tags
+  tags=("v$release_version" "${tags[@]}")
+
+  printf '%s\n' "${blue}Tagging $(git rev-parse --short "$sha") ${grey}($message)${reset}"
+
+  # new_tags holds the tags created (or, in a dry run, that would be created) by this run,
+  # since only those are pushed
+  local -a new_tags
+  local tag failed=0 output old_sha
+  for tag in "${tags[@]}"; do
+    old_sha=$(git rev-parse --verify --quiet --short "refs/tags/$tag^{commit}")
+    if [ -n "$old_sha" ] && [ $force -eq 0 ]; then
+      echo "${grey}Skipped existing tag: $tag${reset}"
+    elif [ $dry_run -eq 1 ]; then
+      [ -n "$old_sha" ] && echo "${yellow}Would replace tag: $tag (was $old_sha)${reset}" || echo "${yellow}Would create tag: $tag${reset}"
+      new_tags+=("$tag")
+    elif output=$(git tag -a -f "$tag" -m "$message" "$sha" 2>&1); then
+      [ -n "$old_sha" ] && echo "${green}Replaced tag: $tag (was $old_sha)${reset}" || echo "${green}Created tag: $tag${reset}"
+      new_tags+=("$tag")
+    else
+      echo "${red}${output}${reset}" >&2
+      failed=1
+    fi
+  done
+
+  [ $push -eq 0 ] && return $failed
+  [ $failed -eq 1 ] && { echo "${red}Not pushing since some tags failed to be created${reset}" >&2; return 1; }
+
+  # Branch to push: the current branch when it is ahead of its upstream, or has no upstream yet
+  # (then it is pushed to origin and tracked). A detached HEAD pushes only the tags.
+  local -a push_args refspecs
+  local branch remote="origin" merge_ref="" ahead
+  if branch=$(git symbolic-ref --quiet --short HEAD); then
+    merge_ref=$(git config "branch.$branch.merge")
+    if [ -n "$merge_ref" ]; then
+      remote=$(git config "branch.$branch.remote")
+      ahead=$(git rev-list --count "$branch@{upstream}..$branch")
+      if [ "$ahead" -gt 0 ]; then
+        refspecs+=("refs/heads/$branch:$merge_ref")
+        # Lease against the remote-tracking ref, so the branch is only overwritten if nobody
+        # pushed to it since the last fetch. A branch that is only behind is never pushed.
+        [ $force_push -eq 1 ] && push_args+=("--force-with-lease=$merge_ref")
+        echo "${grey}Branch $branch is $ahead commit(s) ahead of $remote/${merge_ref#refs/heads/}${reset}"
+      fi
+    else
+      push_args+=(--set-upstream)
+      refspecs+=("refs/heads/$branch:refs/heads/$branch")
+      echo "${grey}Branch $branch has no upstream; it will be pushed to $remote${reset}"
+    fi
+  fi
+
+  # A leading "+" force-pushes just that ref; tags have no remote-tracking ref to lease against
+  local tag_prefix=""
+  [ $force_push -eq 1 ] && tag_prefix="+"
+  for tag in "${new_tags[@]}"; do
+    refspecs+=("${tag_prefix}refs/tags/$tag")
+  done
+
+  [ ${#refspecs[@]} -eq 0 ] && { echo "${grey}Nothing to push: no new tags and the branch is up to date${reset}"; return 0; }
+  [ ${#refspecs[@]} -gt 1 ] && push_args+=(--atomic)
+
+  echo
+  echo "${blue}git push${push_args[*]:+ ${push_args[*]}} $remote${reset}"
+  printf '  %s\n' "${refspecs[@]}"
+
+  [ $dry_run -eq 1 ] && return 0
+
+  local confirm
+  while true; do
+    printf "\n%s ${blue}[Y(es)/N(o)]${reset} " "$([ $force_push -eq 1 ] && echo "${red}Force-push${reset}" || echo "Push") to $remote?" >/dev/tty
+    read -r confirm </dev/tty || { echo >/dev/tty; echo "Aborted: unable to read from terminal." >&2; return 1; }
+    case "$confirm" in
+      [Yy]|[Yy][Ee][Ss]) break;;
+      [Nn]|[Nn][Oo]) echo "${grey}Skipped push${reset}"; return 0;;
+      *) printf '\n%s\n' "${grey}Please enter ${yellow}'Y(es)' ${grey}or ${yellow}'N(o)'.${reset}" >/dev/tty;;
+    esac
+  done
+
+  git push "${push_args[@]}" "$remote" "${refspecs[@]}"
+}
